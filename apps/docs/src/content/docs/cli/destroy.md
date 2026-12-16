@@ -10,6 +10,7 @@ Permanently delete the AWS infrastructure created by `apply` when a project is r
 - Finds your database first: with a live database, destruction needs the data-loss hatch — confirm the prompt naming the cluster, or pass `--allow-data-loss` in automation.
 - Takes a pre-destroy snapshot checkpoint before tearing anything down (skipped only with `--allow-data-loss`); the destroy waits for the snapshot to complete, and a failed or timed-out snapshot aborts the run with the database untouched.
 - Wakes a stopped database back to `available` first, so retiring an asleep environment succeeds instead of failing mid-destroy.
+- Deletes a `create-failed` Valkey/ElastiCache replication group directly before Terraform runs, so a failed cache creation can't wedge the whole teardown and orphan the stack (anything else is left for Terraform; failures warn and proceed).
 - Empties every Terraform-managed S3 bucket before handing off to Terraform, so destroys never trip `BucketNotEmpty`.
 - Asks whether to also delete the S3 state bucket — answering "No" keeps it so `apply` can restore the infrastructure later. `--yes` deletes without asking.
 

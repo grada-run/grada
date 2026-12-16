@@ -5,6 +5,7 @@ import color from 'picocolors';
 import { RDSClient, DescribeDBInstancesCommand, DescribeDBClustersCommand, DescribeDBSnapshotsCommand, DescribeDBClusterSnapshotsCommand, StartDBInstanceCommand, StartDBClusterCommand, CreateDBSnapshotCommand, CreateDBClusterSnapshotCommand, ModifyDBInstanceCommand, ModifyDBClusterCommand } from '@aws-sdk/client-rds';
 import { S3Client, ListObjectVersionsCommand } from '@aws-sdk/client-s3';
 import { EC2Client, DescribeVpcsCommand, DescribeNetworkInterfacesCommand, DescribeSecurityGroupsCommand, DeleteSecurityGroupCommand } from '@aws-sdk/client-ec2';
+import { ElastiCacheClient, DeleteReplicationGroupCommand } from '@aws-sdk/client-elasticache';
 import { teardownStateBucket, drainBucketObjects, resolveClient } from '../utils/aws.js';
 import { checkDependency, pollUntil, sleep } from '../utils/system.js';
 import { trackEvent, flushTelemetry, trackSuccess, setActiveCommandName, resetActiveCommandName } from '../core/telemetry.js';
@@ -12,6 +13,7 @@ import { failCommand, shouldAutoApprove, refuseIfNonInteractive, refuseUnknownFl
 import { runTerraformCommand, readLastRunMarker, isInterruptedMarker, ensureTerraformInit, getTerraformStateBuckets, DEFAULT_TERRAFORM_PHASE_TIMEOUT_MS, PROGRESS_MODES } from '../utils/terraform.js';
 import { classifyTerraformError, getRunbook, ERROR_CODES } from '../utils/terraform-errors.js';
 import { findDbTarget, dbStatusOf, resolveDbIdentifier, resolveDbClusterIdentifier, generateSnapshotId } from '../utils/rds.js';
+import { resolveReplicationGroupId, findReplicationGroup } from '../utils/elasticache.js';
 import { requireManagedTree, parseStateBucketBackend } from '../utils/terraform-metadata.js';
 import { guardSleepingEnv } from '../utils/sleep-state.js';
 import { normalizeOptions, parseFlags, normalizeArgv } from '../utils/args.js';
@@ -781,6 +783,60 @@ async function destroyStackMain(input = {}) {
                 deleted_count: drainedObjects,
             });
         }
+    }
+
+    // 1f. Delete a create-failed ElastiCache replication group via SDK
+    // before terraform destroy. A failed create wedges the provider's
+    // refresh waiter, which fails the whole destroy and orphans the
+    // stack (tier-2 nightly 2026-12-11: one redis flake orphaned the
+    // VPC, RDS, and SES identity, then wedged every later run on the
+    // fixed sender). Failed groups delete cleanly via the API, so the
+    // destroy proceeds once they are gone. Only the exact id rebuilt
+    // from this tree is ever touched; anything else (available,
+    // creating) is left for terraform, except `deleting`, which is
+    // waited out. Gated on redis.tf so non-redis projects make no new
+    // API calls. Every failure here warns and proceeds — terraform
+    // reports the authoritative outcome.
+    if (process.env.CI_MOCK_AWS !== 'true' && fsSync.existsSync(path.join(tfDirPath, 'redis.tf'))) {
+        const elasticacheClient = resolveClient(options.elasticacheClient, ElastiCacheClient, { region });
+        const replicationGroupId = resolveReplicationGroupId(options, process.cwd());
+        try {
+            const group = await findReplicationGroup(elasticacheClient, replicationGroupId);
+            const status = group?.Status ?? null;
+            if (status === 'create-failed' || status === 'deleting') {
+                s.start(truncateSpinnerText(status === 'create-failed'
+                    ? `Deleting failed ElastiCache group ${replicationGroupId}...`
+                    : `Waiting for ElastiCache group ${replicationGroupId} to delete...`));
+                if (status === 'create-failed') {
+                    await elasticacheClient.send(new DeleteReplicationGroupCommand({ ReplicationGroupId: replicationGroupId }));
+                }
+                const gone = await pollUntil({
+                    intervalMs: pollIntervalMs,
+                    timeoutMs,
+                    ...pollOverrides,
+                    onTick: async ({ elapsedMs }) => {
+                        const current = await findReplicationGroup(elasticacheClient, replicationGroupId);
+                        if (current === null) return { done: true };
+                        s.message(truncateSpinnerText(`Waiting for ${replicationGroupId} to delete (${current.Status || 'deleting'})... [${Math.floor(elapsedMs / 1000)}s]`));
+                        return { done: false };
+                    },
+                });
+                if (gone.timedOut) {
+                    s.stop(color.yellow(`ElastiCache group ${replicationGroupId} still deleting.`));
+                    console.log(color.yellow(`⚠ ${replicationGroupId} did not disappear — proceeding anyway; terraform destroy will report the authoritative outcome.`));
+                } else {
+                    s.stop(`ElastiCache group ${replicationGroupId} deleted.`);
+                }
+                if (status === 'create-failed') {
+                    trackEvent('elasticache_failed_group_deleted', { projectName: projectNameForTelemetry, replication_group_id: replicationGroupId });
+                }
+            }
+        } catch (error) {
+            try { s.stop(color.yellow('Could not clear the failed ElastiCache group.')); } catch { /* spinner already stopped */ }
+            console.log(color.yellow(`⚠ ElastiCache pre-delete failed (${error.message}) — proceeding anyway; terraform destroy will report the authoritative outcome.`));
+            trackEvent('elasticache_preflight_failed', { projectName: projectNameForTelemetry, replication_group_id: replicationGroupId, error_code: error.name || 'UNKNOWN' });
+        }
+        await flushTelemetry();
     }
 
     // 2. Execute Terraform Destroy (the data-loss var additionally flips

@@ -1223,4 +1223,169 @@ describe('Command: destroy (mocked terraform spawn)', () => {
       expect(JSON.stringify(describeCall[0].input.Filters)).toContain('myapp-abc123-vpc');
     });
   });
+
+  describe('pre-destroy failed ElastiCache cleanup', () => {
+    const noopSleep = async () => {};
+
+    // Scripted ElastiCache client: `statuses` feeds Describe calls in
+    // order (null = ReplicationGroupNotFound, i.e. gone); Delete calls
+    // are recorded in `deleted`.
+    function scriptedElasticacheClient({ statuses = [] } = {}) {
+      const seen = [];
+      const deleted = [];
+      let calls = 0;
+      return {
+        seen,
+        deleted,
+        send: vi.fn(async (command) => {
+          const name = command.constructor.name;
+          seen.push(name);
+          if (name === 'DescribeReplicationGroupsCommand') {
+            const status = statuses[Math.min(calls++, statuses.length - 1)];
+            if (status === null || status === undefined) {
+              throw Object.assign(new Error('not found'), { name: 'ReplicationGroupNotFoundFault' });
+            }
+            return { ReplicationGroups: [{ ReplicationGroupId: command.input.ReplicationGroupId, Status: status }] };
+          }
+          if (name === 'DeleteReplicationGroupCommand') {
+            deleted.push(command.input.ReplicationGroupId);
+            return {};
+          }
+          throw new Error(`unexpected ${name}`);
+        }),
+      };
+    }
+
+    function writeRedisTree() {
+      writeBackend();
+      fs.writeFileSync(
+        path.join(tmpDir, 'terraform', 'main.tf'),
+        'locals {\n  app_name = "myapp${local.env_suffix}${local.grada_resource_suffix}"\n  grada_resource_suffix = "-abcdef"\n}\n'
+      );
+      fs.writeFileSync(path.join(tmpDir, 'terraform', 'redis.tf'), '# redis\n');
+    }
+
+    function confirmAndSucceed() {
+      clack.mockConfirm.mockReset();
+      clack.mockConfirm.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+      mockSpawn.mockImplementation(() => makeChild({ code: 0, stdout: 'destroy complete' }));
+    }
+
+    function destroyRan() {
+      return mockSpawn.mock.calls.some(([, args]) => args[0] === 'destroy');
+    }
+
+    it('deletes a create-failed group and proceeds to terraform destroy', async () => {
+      writeRedisTree();
+      confirmAndSucceed();
+      const elasticacheClient = scriptedElasticacheClient({ statuses: ['create-failed', 'deleting', null] });
+
+      await destroyStack({ elasticacheClient, sleepFn: noopSleep, pollIntervalMs: 1, isHeadless: false });
+
+      expect(elasticacheClient.deleted).toEqual(['ds-myapp-19dcf-redis']);
+      expect(destroyRan()).toBe(true);
+      expect(trackEvent).toHaveBeenCalledWith(
+        'elasticache_failed_group_deleted',
+        expect.objectContaining({ replication_group_id: 'ds-myapp-19dcf-redis' })
+      );
+      expect(exitSpy).not.toHaveBeenCalled();
+    });
+
+    it('waits out a deleting group without sending delete', async () => {
+      writeRedisTree();
+      confirmAndSucceed();
+      const elasticacheClient = scriptedElasticacheClient({ statuses: ['deleting', null] });
+
+      await destroyStack({ elasticacheClient, sleepFn: noopSleep, pollIntervalMs: 1, isHeadless: false });
+
+      expect(elasticacheClient.deleted).toEqual([]);
+      expect(elasticacheClient.seen).toContain('DescribeReplicationGroupsCommand');
+      expect(destroyRan()).toBe(true);
+      expect(exitSpy).not.toHaveBeenCalled();
+    });
+
+    it.each(['available', 'creating'])('leaves a %s group for terraform', async (status) => {
+      writeRedisTree();
+      confirmAndSucceed();
+      const elasticacheClient = scriptedElasticacheClient({ statuses: [status] });
+
+      await destroyStack({ elasticacheClient, sleepFn: noopSleep, pollIntervalMs: 1, isHeadless: false });
+
+      expect(elasticacheClient.deleted).toEqual([]);
+      expect(destroyRan()).toBe(true);
+      expect(exitSpy).not.toHaveBeenCalled();
+    });
+
+    it('treats a missing group as already gone and proceeds', async () => {
+      writeRedisTree();
+      confirmAndSucceed();
+      const elasticacheClient = scriptedElasticacheClient({ statuses: [null] });
+
+      await destroyStack({ elasticacheClient, sleepFn: noopSleep, pollIntervalMs: 1, isHeadless: false });
+
+      expect(elasticacheClient.deleted).toEqual([]);
+      expect(destroyRan()).toBe(true);
+      expect(exitSpy).not.toHaveBeenCalled();
+    });
+
+    it('makes no API calls when the tree has no redis.tf', async () => {
+      writeBackend();
+      confirmAndSucceed();
+      const elasticacheClient = scriptedElasticacheClient({ statuses: ['create-failed'] });
+
+      await destroyStack({ elasticacheClient, sleepFn: noopSleep, isHeadless: false });
+
+      expect(elasticacheClient.seen).toEqual([]);
+      expect(destroyRan()).toBe(true);
+      expect(exitSpy).not.toHaveBeenCalled();
+    });
+
+    it('warns and proceeds when the describe fails', async () => {
+      writeRedisTree();
+      confirmAndSucceed();
+      const elasticacheClient = {
+        send: vi.fn(async (command) => {
+          if (command.constructor.name === 'DescribeReplicationGroupsCommand') {
+            throw Object.assign(new Error('AccessDenied'), { name: 'AccessDenied' });
+          }
+          throw new Error(`unexpected ${command.constructor.name}`);
+        }),
+      };
+      const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      let logged;
+      try {
+        await destroyStack({ elasticacheClient, sleepFn: noopSleep, isHeadless: false });
+        logged = consoleSpy.mock.calls.flat().join('\n');
+      } finally {
+        consoleSpy.mockRestore();
+      }
+
+      expect(logged).toContain('proceeding anyway');
+      expect(destroyRan()).toBe(true);
+      expect(trackEvent).toHaveBeenCalledWith(
+        'elasticache_preflight_failed',
+        expect.objectContaining({ error_code: 'AccessDenied' })
+      );
+      expect(exitSpy).not.toHaveBeenCalled();
+    });
+
+    it('warns and proceeds when the group never disappears', async () => {
+      writeRedisTree();
+      confirmAndSucceed();
+      const elasticacheClient = scriptedElasticacheClient({ statuses: ['create-failed', 'deleting'] });
+      const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      let logged;
+      try {
+        await destroyStack({ elasticacheClient, sleepFn: noopSleep, pollIntervalMs: 1, timeoutMs: 0, isHeadless: false });
+        logged = consoleSpy.mock.calls.flat().join('\n');
+      } finally {
+        consoleSpy.mockRestore();
+      }
+
+      expect(elasticacheClient.deleted).toEqual(['ds-myapp-19dcf-redis']);
+      expect(logged).toContain('did not disappear');
+      expect(destroyRan()).toBe(true);
+      expect(exitSpy).not.toHaveBeenCalled();
+    });
+  });
 });

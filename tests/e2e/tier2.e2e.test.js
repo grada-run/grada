@@ -22,6 +22,7 @@ import {
 } from '@aws-sdk/client-ecs';
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
 import {
     e2eEnv,
     assertPrerequisites,
@@ -43,7 +44,12 @@ const env = e2eEnv({ mockAws: false });
 const PROJECT_NAME = 'grada-e2e-t2';
 const E2E_DOMAIN = 'grada-e2e-dummy.com';
 const PINNED_MODEL = 'anthropic.claude-3-sonnet-20240229-v1:0';
-const FROM_ADDRESS = `noreply@${E2E_DOMAIN}`;
+// Per-run sender: SES email identities are account singletons, so a
+// fixed noreply@ wedges every later run when one run orphans it (the
+// 2026-12-11 redis flake did exactly that). The stamp makes each run's
+// identity unique; teardown still deletes it, but a leak no longer
+// blocks the schedule.
+const FROM_ADDRESS = `noreply+t2-${randomBytes(4).toString('hex')}@${E2E_DOMAIN}`;
 
 // Fixture app: a Node project whose real dependencies (pg, ioredis) survive
 // the Dockerfile's `npm ci --omit=dev`. index.js keeps framework detection
@@ -165,7 +171,7 @@ describe.skipIf(!process.env.AWS_ACCESS_KEY_ID)('Tier 2: live service acceptance
             // (pg/ioredis are not detected), so detection must not decide.
             const init = runCli(['init', '--target', 'ecs', '--headless', '--framework', 'node', '--needsDatabase', '--db-engine', 'postgres',
                 '--with', 'db:redis,queue:sqs,storage:s3,email:ses,ai:bedrock,db:dynamodb',
-                '--domain', E2E_DOMAIN, '--project-name', PROJECT_NAME, '--model', PINNED_MODEL], { cwd: dir, env });
+                '--domain', E2E_DOMAIN, '--from-email', FROM_ADDRESS, '--project-name', PROJECT_NAME, '--model', PINNED_MODEL], { cwd: dir, env });
             expect(init.status).toBe(0);
             // Read the region before any other assertion: an early failure
             // must not poison later steps with an undefined region.
